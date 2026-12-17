@@ -1,0 +1,709 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Write project files
+        run: |
+          cat > 'settings.gradle.kts' <<'GAMEAI_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GameAI"
+          include(":app")
+          GAMEAI_EOF
+          cat > 'build.gradle.kts' <<'GAMEAI_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          GAMEAI_EOF
+          cat > 'gradle.properties' <<'GAMEAI_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          GAMEAI_EOF
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'GAMEAI_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.gameai.helper"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.gameai.helper"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'GAMEAI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".TapService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+              </application>
+          </manifest>
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'GAMEAI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Game AI</string>
+              <string name="service_desc">Shows a floating button and performs the taps and swipes of your saved combos.</string>
+          </resources>
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/res/xml'
+          cat > 'app/src/main/res/xml/accessibility_config.xml' <<'GAMEAI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/ComboStore.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          data class Step(
+              val delay: Long,
+              val x1: Float,
+              val y1: Float,
+              val x2: Float,
+              val y2: Float,
+              val duration: Long
+          )
+
+          data class Combo(var name: String, val steps: List<Step>)
+
+          object ComboStore {
+              private const val PREFS = "combos"
+              private const val KEY = "data"
+
+              fun load(ctx: Context): MutableList<Combo> {
+                  val out = mutableListOf<Combo>()
+                  try {
+                      val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "[]")
+                      val arr = JSONArray(raw)
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          val sa = o.getJSONArray("steps")
+                          val steps = mutableListOf<Step>()
+                          for (j in 0 until sa.length()) {
+                              val a = sa.getJSONArray(j)
+                              steps.add(
+                                  Step(
+                                      a.getLong(0),
+                                      a.getDouble(1).toFloat(),
+                                      a.getDouble(2).toFloat(),
+                                      a.getDouble(3).toFloat(),
+                                      a.getDouble(4).toFloat(),
+                                      a.getLong(5)
+                                  )
+                              )
+                          }
+                          out.add(Combo(o.getString("name"), steps))
+                      }
+                  } catch (e: Exception) {
+                      // ignore broken data
+                  }
+                  return out
+              }
+
+              fun save(ctx: Context, list: List<Combo>) {
+                  val arr = JSONArray()
+                  for (c in list) {
+                      val o = JSONObject()
+                      o.put("name", c.name)
+                      val sa = JSONArray()
+                      for (s in c.steps) {
+                          val a = JSONArray()
+                          a.put(s.delay)
+                          a.put(s.x1.toDouble())
+                          a.put(s.y1.toDouble())
+                          a.put(s.x2.toDouble())
+                          a.put(s.y2.toDouble())
+                          a.put(s.duration)
+                          sa.put(a)
+                      }
+                      o.put("steps", sa)
+                      arr.put(o)
+                  }
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .edit().putString(KEY, arr.toString()).apply()
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/MaxHeightScrollView.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.content.Context
+          import android.widget.ScrollView
+
+          class MaxHeightScrollView(ctx: Context, private val maxH: Int) : ScrollView(ctx) {
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  super.onMeasure(
+                      widthMeasureSpec,
+                      MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+                  )
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/TapService.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import kotlin.math.abs
+
+          class TapService : AccessibilityService() {
+
+              companion object {
+                  var instance: TapService? = null
+              }
+
+              private lateinit var wm: WindowManager
+              private val handler = Handler(Looper.getMainLooper())
+              private var root: LinearLayout? = null
+              private var panel: MaxHeightScrollView? = null
+              private var list: LinearLayout? = null
+              private var recordView: FrameLayout? = null
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  hideBubble()
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun roundedBg(color: Int, radius: Float): GradientDrawable {
+                  val d = GradientDrawable()
+                  d.setColor(color)
+                  d.cornerRadius = radius
+                  return d
+              }
+
+              // ---------- floating bubble ----------
+
+              fun showBubble() {
+                  if (root != null) {
+                      root?.visibility = View.VISIBLE
+                      return
+                  }
+
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.VERTICAL
+
+                  val bubble = TextView(this)
+                  bubble.text = "AI"
+                  bubble.setTextColor(Color.WHITE)
+                  bubble.textSize = 16f
+                  bubble.setTypeface(null, Typeface.BOLD)
+                  bubble.gravity = Gravity.CENTER
+                  val oval = GradientDrawable()
+                  oval.shape = GradientDrawable.OVAL
+                  oval.setColor(0xCC1E88E5.toInt())
+                  bubble.background = oval
+                  bubble.layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+
+                  val sc = MaxHeightScrollView(this, (resources.displayMetrics.heightPixels * 0.6).toInt())
+                  sc.visibility = View.GONE
+                  sc.background = roundedBg(0xEE202124.toInt(), dp(12).toFloat())
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.minimumWidth = dp(180)
+                  l.setPadding(dp(6), dp(6), dp(6), dp(6))
+                  sc.addView(l)
+
+                  r.addView(bubble)
+                  val lp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.topMargin = dp(6)
+                  r.addView(sc, lp)
+
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  p.gravity = Gravity.TOP or Gravity.START
+                  p.x = dp(8)
+                  p.y = dp(100)
+
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+                  bubble.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = p.x
+                              startY = p.y
+                              touchX = e.rawX
+                              touchY = e.rawY
+                              moved = false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (e.rawX - touchX).toInt()
+                              val dy = (e.rawY - touchY).toInt()
+                              if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                              if (moved) {
+                                  p.x = startX + dx
+                                  p.y = startY + dy
+                                  wm.updateViewLayout(r, p)
+                              }
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) togglePanel()
+                          }
+                      }
+                      true
+                  }
+
+                  root = r
+                  panel = sc
+                  list = l
+                  wm.addView(r, p)
+              }
+
+              private fun hideBubble() {
+                  val r = root
+                  if (r != null) {
+                      try {
+                          wm.removeView(r)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  root = null
+                  panel = null
+                  list = null
+              }
+
+              private fun togglePanel() {
+                  val sc = panel ?: return
+                  if (sc.visibility == View.VISIBLE) {
+                      sc.visibility = View.GONE
+                  } else {
+                      refreshPanel()
+                      sc.visibility = View.VISIBLE
+                  }
+              }
+
+              private fun item(label: String, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 15f
+                  t.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun refreshPanel() {
+                  val l = list ?: return
+                  l.removeAllViews()
+                  l.addView(item("● Record new combo") { startRecording() })
+
+                  val combos = ComboStore.load(this)
+                  if (combos.isEmpty()) {
+                      val t = TextView(this)
+                      t.text = "No combos yet"
+                      t.setTextColor(0xFF9E9E9E.toInt())
+                      t.textSize = 13f
+                      t.setPadding(dp(12), dp(6), dp(12), dp(6))
+                      l.addView(t)
+                  }
+                  for (c in combos) {
+                      l.addView(item("▶ " + c.name) {
+                          panel?.visibility = View.GONE
+                          play(c)
+                      })
+                  }
+                  l.addView(item("✕ Hide bubble") { hideBubble() })
+              }
+
+              // ---------- playing a combo ----------
+
+              private fun play(c: Combo) {
+                  var t = 150L
+                  for (s in c.steps) {
+                      t += s.delay
+                      val at = t
+                      handler.postDelayed({ perform(s) }, at)
+                      t += s.duration
+                  }
+              }
+
+              private fun perform(s: Step) {
+                  val path = Path()
+                  path.moveTo(s.x1, s.y1)
+                  if (s.x1 != s.x2 || s.y1 != s.y2) {
+                      path.lineTo(s.x2, s.y2)
+                  }
+                  val stroke = GestureDescription.StrokeDescription(path, 0L, s.duration.coerceAtLeast(1L))
+                  val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              // ---------- recording a combo ----------
+
+              private fun startRecording() {
+                  panel?.visibility = View.GONE
+                  root?.visibility = View.INVISIBLE
+
+                  val ctx: TapService = this
+                  val steps = mutableListOf<Step>()
+                  var downT = 0L
+                  var lastUp = 0L
+                  var sx = 0f
+                  var sy = 0f
+                  var first = true
+
+                  val rv = object : FrameLayout(ctx) {
+                      override fun onTouchEvent(e: MotionEvent): Boolean {
+                          when (e.actionMasked) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  downT = SystemClock.uptimeMillis()
+                                  sx = e.rawX
+                                  sy = e.rawY
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  val up = SystemClock.uptimeMillis()
+                                  val delay = if (first) 0L else downT - lastUp
+                                  val dur = (up - downT).coerceAtLeast(40L)
+                                  steps.add(Step(delay, sx, sy, e.rawX, e.rawY, dur))
+                                  lastUp = up
+                                  first = false
+                              }
+                          }
+                          return true
+                      }
+                  }
+                  rv.setBackgroundColor(0x44000000)
+
+                  val done = TextView(ctx)
+                  done.text = "■ STOP & SAVE  (recording...)"
+                  done.setTextColor(Color.WHITE)
+                  done.textSize = 15f
+                  done.setTypeface(null, Typeface.BOLD)
+                  done.setPadding(dp(18), dp(12), dp(18), dp(12))
+                  done.background = roundedBg(0xFFE53935.toInt(), dp(24).toFloat())
+                  done.setOnClickListener { finishRecording(steps) }
+
+                  val dlp = FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  )
+                  dlp.topMargin = dp(16)
+                  rv.addView(done, dlp)
+
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  recordView = rv
+                  wm.addView(rv, p)
+              }
+
+              private fun finishRecording(steps: List<Step>) {
+                  val rv = recordView
+                  if (rv != null) {
+                      try {
+                          wm.removeView(rv)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  recordView = null
+                  root?.visibility = View.VISIBLE
+
+                  if (steps.isEmpty()) {
+                      Toast.makeText(this, "Nothing recorded", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val combos = ComboStore.load(this)
+                  val name = "Combo " + (combos.size + 1)
+                  combos.add(Combo(name, steps.toList()))
+                  ComboStore.save(this, combos)
+                  Toast.makeText(this, "Saved: " + name, Toast.LENGTH_SHORT).show()
+              }
+          }
+          GAMEAI_EOF
+          mkdir -p 'app/src/main/java/com/gameai/helper'
+          cat > 'app/src/main/java/com/gameai/helper/MainActivity.kt' <<'GAMEAI_EOF'
+          package com.gameai.helper
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var content: LinearLayout
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(0xFF121212.toInt())
+                  content = LinearLayout(this)
+                  content.orientation = LinearLayout.VERTICAL
+                  content.setPadding(dp(20), dp(40), dp(20), dp(30))
+                  sv.addView(content)
+                  setContentView(sv)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  build()
+              }
+
+              private fun text(s: String, size: Float, color: Int): TextView {
+                  val t = TextView(this)
+                  t.text = s
+                  t.textSize = size
+                  t.setTextColor(color)
+                  return t
+              }
+
+              private fun button(label: String, color: Int, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.textSize = 17f
+                  t.setTextColor(Color.WHITE)
+                  t.gravity = android.view.Gravity.CENTER
+                  t.setPadding(dp(16), dp(16), dp(16), dp(16))
+                  val d = GradientDrawable()
+                  d.setColor(color)
+                  d.cornerRadius = dp(14).toFloat()
+                  t.background = d
+                  val lp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.topMargin = dp(12)
+                  t.layoutParams = lp
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun build() {
+                  content.removeAllViews()
+                  content.addView(text("Game AI", 30f, Color.WHITE))
+
+                  val on = TapService.instance != null
+                  val status = if (on) "Service is ON - ready" else "Service is OFF - turn on \"Game AI\" in Accessibility settings"
+                  val st = text(status, 14f, if (on) 0xFF66BB6A.toInt() else 0xFFFFA726.toInt())
+                  st.setPadding(0, dp(8), 0, dp(8))
+                  content.addView(st)
+
+                  content.addView(button("START AI", 0xFF1E88E5.toInt()) {
+                      val s = TapService.instance
+                      if (s == null) {
+                          Toast.makeText(this, "Turn on Game AI in Accessibility first", Toast.LENGTH_LONG).show()
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      } else {
+                          s.showBubble()
+                          moveTaskToBack(true)
+                      }
+                  })
+
+                  content.addView(button("Open Accessibility settings", 0xFF424242.toInt()) {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  })
+
+                  val head = text("My combos", 20f, Color.WHITE)
+                  head.setPadding(0, dp(28), 0, dp(4))
+                  content.addView(head)
+                  content.addView(text("Record combos with the floating button, inside your game. Tap a combo here to rename or delete it.", 13f, 0xFF9E9E9E.toInt()))
+
+                  val combos = ComboStore.load(this)
+                  if (combos.isEmpty()) {
+                      val e = text("No combos yet", 15f, 0xFF757575.toInt())
+                      e.setPadding(0, dp(16), 0, 0)
+                      content.addView(e)
+                  }
+                  for (c in combos) {
+                      val row = text(c.name + "   (" + c.steps.size + " steps)", 17f, Color.WHITE)
+                      row.setPadding(dp(14), dp(16), dp(14), dp(16))
+                      val d = GradientDrawable()
+                      d.setColor(0xFF1E1E1E.toInt())
+                      d.cornerRadius = dp(10).toFloat()
+                      row.background = d
+                      val lp = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(10)
+                      row.layoutParams = lp
+                      row.setOnClickListener { options(c) }
+                      content.addView(row)
+                  }
+              }
+
+              private fun options(c: Combo) {
+                  AlertDialog.Builder(this)
+                      .setTitle(c.name)
+                      .setItems(arrayOf("Rename", "Delete")) { _, which ->
+                          if (which == 0) rename(c) else delete(c)
+                      }
+                      .show()
+              }
+
+              private fun rename(c: Combo) {
+                  val et = EditText(this)
+                  et.setText(c.name)
+                  AlertDialog.Builder(this)
+                      .setTitle("Rename combo")
+                      .setView(et)
+                      .setPositiveButton("Save") { _, _ ->
+                          val all = ComboStore.load(this)
+                          val i = all.indexOfFirst { it.name == c.name }
+                          val n = et.text.toString().trim()
+                          if (i >= 0 && n.isNotEmpty()) {
+                              all[i].name = n
+                              ComboStore.save(this, all)
+                          }
+                          build()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun delete(c: Combo) {
+                  val all = ComboStore.load(this)
+                  val i = all.indexOfFirst { it.name == c.name }
+                  if (i >= 0) {
+                      all.removeAt(i)
+                      ComboStore.save(this, all)
+                  }
+                  build()
+              }
+          }
+          GAMEAI_EOF
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameAI-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
