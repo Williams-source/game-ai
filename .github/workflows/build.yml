@@ -243,6 +243,7 @@ jobs:
           import android.widget.TextView
           import android.widget.Toast
           import kotlin.math.abs
+          import kotlin.math.hypot
 
           class TapService : AccessibilityService() {
 
@@ -255,6 +256,256 @@ jobs:
               private var root: LinearLayout? = null
               private var panel: MaxHeightScrollView? = null
               private var list: LinearLayout? = null
+              private var recordView: FrameLayout? = null
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  hideBubble()
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun roundedBg(color: Int, radius: Float): GradientDrawable {
+                  val d = GradientDrawable()
+                  d.setColor(color)
+                  d.cornerRadius = radius
+                  return d
+              }
+
+              // ---------- floating bubble ----------
+
+              fun showBubble() {
+                  if (root != null) {
+                      root?.visibility = View.VISIBLE
+                      return
+                  }
+
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.VERTICAL
+
+                  val bubble = TextView(this)
+                  bubble.text = "AI"
+                  bubble.setTextColor(Color.WHITE)
+                  bubble.textSize = 16f
+                  bubble.setTypeface(null, Typeface.BOLD)
+                  bubble.gravity = Gravity.CENTER
+                  val oval = GradientDrawable()
+                  oval.shape = GradientDrawable.OVAL
+                  oval.setColor(0xCC1E88E5.toInt())
+                  bubble.background = oval
+                  bubble.layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+
+                  val sc = MaxHeightScrollView(this, (resources.displayMetrics.heightPixels * 0.6).toInt())
+                  sc.visibility = View.GONE
+                  sc.background = roundedBg(0xEE202124.toInt(), dp(12).toFloat())
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.minimumWidth = dp(180)
+                  l.setPadding(dp(6), dp(6), dp(6), dp(6))
+                  sc.addView(l)
+
+                  r.addView(bubble)
+                  val lp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.topMargin = dp(6)
+                  r.addView(sc, lp)
+
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  p.gravity = Gravity.TOP or Gravity.START
+                  p.x = dp(8)
+                  p.y = dp(100)
+
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+                  bubble.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = p.x
+                              startY = p.y
+                              touchX = e.rawX
+                              touchY = e.rawY
+                              moved = false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (e.rawX - touchX).toInt()
+                              val dy = (e.rawY - touchY).toInt()
+                              if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                              if (moved) {
+                                  p.x = startX + dx
+                                  p.y = startY + dy
+                                  wm.updateViewLayout(r, p)
+                              }
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) togglePanel()
+                          }
+                      }
+                      true
+                  }
+
+                  root = r
+                  panel = sc
+                  list = l
+                  wm.addView(r, p)
+              }
+
+              private fun hideBubble() {
+                  val r = root
+                  if (r != null) {
+                      try {
+                          wm.removeView(r)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  root = null
+                  panel = null
+                  list = null
+              }
+
+              private fun togglePanel() {
+                  val sc = panel ?: return
+                  if (sc.visibility == View.VISIBLE) {
+                      sc.visibility = View.GONE
+                  } else {
+                      refreshPanel()
+                      sc.visibility = View.VISIBLE
+                  }
+              }
+
+              private fun item(label: String, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 15f
+                  t.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun header(label: String): TextView {
+                  val t = TextView(this)
+                  t.text = label
+                  t.setTextColor(0xFF90CAF9.toInt())
+                  t.textSize = 12f
+                  t.setPadding(dp(12), dp(10), dp(12), dp(2))
+                  return t
+              }
+
+              private fun refreshPanel() {
+                  val l = list ?: return
+                  l.removeAllViews()
+                  l.addView(item("● Record new combo") { startRecording() })
+                  l.addView(item("⚙ Calibrate buttons") { startCalibration() })
+
+                  l.addView(header("SKILL MOVES (Classic controls)"))
+                  val cal = CalibStore.load(this)
+                  if (cal == null) {
+                      val t = TextView(this)
+                      t.text = "Tap Calibrate first"
+                      t.setTextColor(0xFF9E9E9E.toInt())
+                      t.textSize = 13f
+                      t.setPadding(dp(12), dp(6), dp(12), dp(6))
+                      l.addView(t)
+                  } else {
+                      for (c in Presets.build(cal)) {
+                          l.addView(item("▶ " + c.name) {
+                              panel?.visibility = View.GONE
+                              play(c)
+                          })
+                      }
+                  }
+
+                  l.addView(header("MY COMBOS"))
+                  val combos = ComboStore.load(this)
+                  if (combos.isEmpty()) {
+                      val t = TextView(this)
+                      t.text = "No combos yet"
+                      t.setTextColor(0xFF9E9E9E.toInt())
+                      t.textSize = 13f
+                      t.setPadding(dp(12), dp(6), dp(12), dp(6))
+                      l.addView(t)
+                  }
+                  for (c in combos) {
+                      l.addView(item("▶ " + c.name) {
+                          panel?.visibility = View.GONE
+                          play(c)
+                      })
+                  }
+                  l.addView(item("✕ Hide bubble") { hideBubble() })
+              }
+
+              // ---------- playing a combo ----------
+
+              private fun play(c: Combo) {
+                  var t = 150L
+                  for (s in c.steps) {
+                      t += s.delay
+                      val at = t
+                      handler.postDelayed({ perform(s) }, at)
+                      t += s.duration
+                  }
+              }
+
+              private fun perform(s: Step) {
+                  val path = Path()
+                  path.moveTo(s.x1, s.y1)
+                  if (s.x1 != s.x2 || s.y1 != s.y2) {
+                      path.lineTo(s.x2, s.y2)
+                  }
+                  val stroke = GestureDescription.StrokeDescription(path, 0L, s.duration.coerceAtLeast(1L))
+                  val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              // ---------- recording a combo ----------
+
+              private fun startRecording() {
+                  panel?.visibility = View.GONE
+                  root?.visibility = View.INVISIBLE
+
+                  val ctx: TapService = this
+                  val steps = mutableListOf<Step>()
+                  var downT = 0L
+                  var lastUp = 0L
+                  var sx = 0f
+                  var sy = 0f
+                  var first = true
+
+                  val rv = object : FrameLayout(ctx) {
+                      override fun onTouchEvent(e: MotionEvent): Boolean {
+                          when (e.actionMasked) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  downT = SystemClock.uptimeMillis()
+                                  sx = e.rawX
+                                  sy = e.rawY
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  val up = SystemClock.uptimeMillis()
+                                  val delay = if (first) 0L else downT - lastUp
+                                  val dur = (up - downT).coerceAtLeast(40L)
               private var recordView: FrameLayout? = null
 
               override fun onServiceConnected() {
